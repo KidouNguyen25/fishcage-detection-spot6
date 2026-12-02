@@ -1,0 +1,54 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Virtual environments and editor state
+.venv/
+venv/
+ENV/
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Generated installer/release artifacts
+installer/build-*/
+installer/toolchain/
+build/
+dist/
+*.iss.tmp
+*.staging/
+*.incoming/
+*.backup/
+*.repair
+
+# Model weights and local ML runtimes
+*.pt
+*.pth
+*.onnx
+*.engine
+*.safetensors
+runtime/
+models/
+
+# Logs and local metadata
+*.log
+desktop.ini
+Thumbs.db
+.DS_Store
+
+# GIS working outputs (keep source datasets explicit if they must be versioned)
+outputs/
+output/
+results/
+scratch/
+*.gpkg-wal
+*.gpkg-shm
+*.qgs~
+*.qgz~

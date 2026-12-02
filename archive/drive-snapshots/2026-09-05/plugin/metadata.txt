@@ -1,0 +1,15 @@
+[general]
+name=SPOT6 Cage Detection (AI)
+qgisMinimumVersion=3.28
+qgisMaximumVersion=4.99
+description=Nhan dien long be tu anh ve tinh SPOT6 bang model offline dong goi kem runtime CPU.
+about=Bo cong cu Processing gom Chay nhanh cho nguoi dung cuoi, YOLO OBB, hau xu ly, GPKG + QC va bang duyet nhan. Runtime/model/config phat hanh duoc kiem tra SHA-256 va tu khoi phuc tu recovery cache offline. Ban spot6_human_v3 la PILOT_UNVALIDATED: ket qua phai duoc ra soat, khong duoc cong bo nhu do chinh xac tong quat.
+version=0.6.0
+author=Nguyễn Đức Toàn
+email=ninjagokillkamenrider@gmail.com
+tracker=https://example.local/issues
+repository=https://example.local/repo
+tags=aquaculture,cage,detection,spot6,satellite,yolo,obb
+category=Raster
+hasProcessingProvider=yes
+experimental=True
