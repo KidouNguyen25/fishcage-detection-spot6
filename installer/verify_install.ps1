@@ -8,12 +8,40 @@ $ErrorActionPreference = 'Stop'
 
 function Resolve-SafeChild {
     param([Parameter(Mandatory)] [string]$Root, [Parameter(Mandatory)] [string]$Relative)
-    if (-not $Relative -or [System.IO.Path]::IsPathRooted($Relative)) {
+    if (-not $Relative -or
+        $Relative.Contains([char]92) -or
+        $Relative.Contains(':') -or
+        $Relative.Contains([char]0) -or
+        [System.IO.Path]::IsPathRooted($Relative)) {
         throw "Unsafe managed path: $Relative"
     }
-    $parts = $Relative.Replace('/', '\').Split('\')
-    if ($parts -contains '..' -or $parts -contains '.') { throw "Unsafe managed path: $Relative" }
-    return Join-Path $Root ($Relative.Replace('/', '\'))
+    $parts = $Relative.Split('/')
+    if ($parts -contains '' -or $parts -contains '..' -or $parts -contains '.') {
+        throw "Unsafe managed path: $Relative"
+    }
+
+    $rootFull = [System.IO.Path]::GetFullPath($Root).TrimEnd([char[]]@('\', '/'))
+    $targetFull = [System.IO.Path]::GetFullPath(
+        (Join-Path $rootFull ($Relative.Replace('/', '\')))
+    )
+    $rootPrefix = $rootFull + '\'
+    if ($targetFull -ne $rootFull -and
+        -not $targetFull.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Managed path escapes its root: $Relative"
+    }
+
+    # Reject symlinks/junctions in every existing component before hashing.
+    $current = $rootFull
+    foreach ($part in $parts) {
+        $current = Join-Path $current $part
+        if (Test-Path -LiteralPath $current) {
+            $item = Get-Item -LiteralPath $current -Force
+            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Managed path traverses a reparse point: $Relative"
+            }
+        }
+    }
+    return $targetFull
 }
 
 function Get-Sha256 {

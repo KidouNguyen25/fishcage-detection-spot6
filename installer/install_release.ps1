@@ -40,6 +40,43 @@ function Restore-AppItems {
     if ($errors.Count -gt 0) { throw "Rollback app khong hoan tat: $($errors -join '; ')" }
 }
 
+function Resolve-SafeChild {
+    param([Parameter(Mandatory)] [string]$Root, [Parameter(Mandatory)] [string]$Relative)
+    if (-not $Relative -or
+        $Relative.Contains([char]92) -or
+        $Relative.Contains(':') -or
+        $Relative.Contains([char]0) -or
+        [System.IO.Path]::IsPathRooted($Relative)) {
+        throw "Unsafe previous managed path: $Relative"
+    }
+
+    $parts = $Relative.Split('/')
+    if ($parts -contains '' -or $parts -contains '.' -or $parts -contains '..') {
+        throw "Unsafe previous managed path: $Relative"
+    }
+    $rootFull = [System.IO.Path]::GetFullPath($Root).TrimEnd([char[]]@('\', '/'))
+    $targetFull = [System.IO.Path]::GetFullPath(
+        (Join-Path $rootFull ($Relative.Replace('/', '\')))
+    )
+    $rootPrefix = $rootFull + '\'
+    if ($targetFull -ne $rootFull -and
+        -not $targetFull.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Previous managed path escapes its root: $Relative"
+    }
+
+    $current = $rootFull
+    foreach ($part in $parts) {
+        $current = Join-Path $current $part
+        if (Test-Path -LiteralPath $current) {
+            $item = Get-Item -LiteralPath $current -Force
+            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Previous managed path traverses a reparse point: $Relative"
+            }
+        }
+    }
+    return $targetFull
+}
+
 function Get-PreviousOwnedDataFiles {
     param([Parameter(Mandatory)] [string]$ManifestPath, [Parameter(Mandatory)] [string]$Root)
     if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) { return @() }
@@ -50,8 +87,8 @@ function Get-PreviousOwnedDataFiles {
     $owned = @()
     foreach ($entry in $entries.PSObject.Properties) {
         $relative = [string]$entry.Name
-        if ($relative -match '(^|[\\/])\.\.([\\/]|$)|^[\\/]|^[A-Za-z]:') { continue }
-        $destination = Join-Path $Root ($relative -replace '/', '\')
+        try { $destination = Resolve-SafeChild -Root $Root -Relative $relative }
+        catch { continue }
         if (-not (Test-Path -LiteralPath $destination -PathType Leaf)) { continue }
         $expected = [string]$entry.Value
         if ($expected -match '^[0-9a-fA-F]{64}$') {
@@ -245,6 +282,14 @@ $stagedEdition = [string]$stagedManifest.edition
 if ($stagedEdition -notin @('ai', 'traditional')) {
     throw "Unknown release edition: $stagedEdition"
 }
+if ([string]$stagedManifest.distribution.runtime -eq 'cpu-online') {
+    foreach ($relative in @('installer\online_runtime.ps1', 'installer\online_runtime.json')) {
+        $bootstrapPath = Join-Path $StagedRoot $relative
+        if (-not (Test-Path -LiteralPath $bootstrapPath -PathType Leaf)) {
+            throw "Online runtime staging thieu file: $bootstrapPath"
+        }
+    }
+}
 $pluginId = 'spot6_cage_detection'
 if ($stagedManifest.install_identity -and $stagedManifest.install_identity.plugin_id) {
     $pluginId = [string]$stagedManifest.install_identity.plugin_id
@@ -303,8 +348,11 @@ try {
     # rolls the transaction back like any other post-install step.
     if ([string]$stagedManifest.distribution.runtime -eq 'cpu-online') {
         $onlineScript = Join-Path $AppRoot 'installer\online_runtime.ps1'
-        if (-not (Test-Path -LiteralPath $onlineScript -PathType Leaf)) {
-            throw "Online runtime script missing: $onlineScript"
+        $onlineManifest = Join-Path $AppRoot 'installer\online_runtime.json'
+        foreach ($bootstrapPath in @($onlineScript, $onlineManifest)) {
+            if (-not (Test-Path -LiteralPath $bootstrapPath -PathType Leaf)) {
+                throw "Online runtime bootstrap file missing: $bootstrapPath"
+            }
         }
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $onlineScript -AppRoot $AppRoot
         if ($LASTEXITCODE -ne 0) { throw 'Online runtime provisioning failed.' }

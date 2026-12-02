@@ -8,6 +8,9 @@ doi nguoi dung nap san mot raster da phan doan tu phan mem khac.
 
 from __future__ import annotations
 
+import math
+from pathlib import Path
+
 import numpy as np
 from osgeo import gdal
 from qgis.core import (
@@ -22,6 +25,7 @@ from .base import Spot6Algorithm
 LUM = np.array([0.299, 0.587, 0.114], dtype=np.float32)
 SAMPLE_PX = 60000
 ROW_BLOCK = 256
+COL_BLOCK = 1024
 
 
 def kmeans_centers(sample, k, iters=25, tol=0.05):
@@ -59,16 +63,12 @@ def assign_labels(rgb, centers):
     return out
 
 
-def split_classes(labels, centers, margin, cap):
-    """Lop mat nuoc = lop chiem dien tich lon nhat. Lop long be = cac lop sang
-    hon lop nuoc it nhat `margin` muc xam, lay dan tu sang nhat xuong va dung
-    lai khi tong dien tich vuot `cap` phan dien tich anh.
-
-    Da thu bo tran cho lop sang nhat (o luoi day dan be co lop be vuot 5 %):
-    tren 30 anh o hieu chuan, F1 tut tu 0,46 xuong 0,10 vi lop sang nhat cua
-    nhung o thua be la bo bien va vet song. Giu nguyen tran."""
+def split_classes_from_counts(counts, centers, margin, cap):
+    """Choose cage/water classes from a raster-wide histogram."""
+    counts = np.asarray(counts, dtype=np.int64)
     k = centers.shape[0]
-    counts = np.array([int((labels == c + 1).sum()) for c in range(k)], dtype=np.int64)
+    if counts.shape != (k,):
+        raise ValueError("class histogram must contain one count per cluster")
     lum = centers @ LUM
     water_i = int(counts.argmax())
     frac = counts / max(1, int(counts.sum()))
@@ -82,6 +82,39 @@ def split_classes(labels, centers, margin, cap):
         cum += float(frac[c])
     water = [c + 1 for c in range(k) if (c + 1) not in cage]
     return cage, water, lum, counts, cum
+
+
+def split_classes(labels, centers, margin, cap):
+    """Compatibility wrapper for in-memory callers and existing fixtures."""
+    counts = np.bincount(
+        np.asarray(labels, dtype=np.int64).ravel(),
+        minlength=centers.shape[0] + 1,
+    )[1 : centers.shape[0] + 1]
+    return split_classes_from_counts(counts, centers, margin, cap)
+
+
+def _read_rgb_window(dataset, xoff, yoff, width, height):
+    """Read a bounded RGB window; never materialize the full source raster."""
+    bands = [
+        dataset.GetRasterBand(index).ReadAsArray(xoff, yoff, width, height)
+        for index in (1, 2, 3)
+    ]
+    if any(band is None for band in bands):
+        raise QgsProcessingException("Không đọc được một trong ba band RGB.")
+    return np.dstack(bands).astype(np.float32, copy=False)
+
+
+def _read_valid_window(dataset, xoff, yoff, width, height):
+    """Combine GDAL per-band masks, including nodata and alpha-derived masks."""
+    masks = [
+        dataset.GetRasterBand(index)
+        .GetMaskBand()
+        .ReadAsArray(xoff, yoff, width, height)
+        for index in (1, 2, 3)
+    ]
+    if any(mask is None for mask in masks):
+        raise QgsProcessingException("Không đọc được mask hợp lệ của raster.")
+    return np.logical_and.reduce([mask > 0 for mask in masks])
 
 
 class Spot6ClassifyAlgorithm(Spot6Algorithm):
@@ -103,7 +136,7 @@ class Spot6ClassifyAlgorithm(Spot6Algorithm):
         return self.tr(
             "Phân cụm phổ ảnh RGB thành k lớp bằng k-means, rồi tự chọn lớp lồng bè "
             "và lớp mặt nước theo độ sáng trung bình của tâm cụm.\n\n"
-            "Đầu ra là raster phân lớp 1 băng (giá trị 1..k) dùng làm đầu vào cho "
+            "Đầu ra là raster phân lớp 1 băng (giá trị 1..k, 0 = NoData) dùng làm đầu vào cho "
             "bước 04. Hai chuỗi nhãn lớp được ghi ra nhật ký và trả về ở khóa "
             "CAGE_LABELS / WATER_LABELS để nối thẳng sang bước 04."
         )
@@ -157,31 +190,107 @@ class Spot6ClassifyAlgorithm(Spot6Algorithm):
         cap = self.parameterAsDouble(parameters, self.MAX_CAGE_FRACTION, context)
         out_path = self.parameterAsOutputLayer(parameters, self.OUTPUT, context)
 
-        src = gdal.Open(str(layer.source()).split("|", 1)[0])
+        src = gdal.Open(str(layer.source()).split("|", 1)[0], gdal.GA_ReadOnly)
         if src is None:
             raise QgsProcessingException("GDAL không mở được raster đầu vào.")
         if src.RasterCount < 3:
+            src = None
             raise QgsProcessingException("Ảnh đầu vào phải có tối thiểu 3 băng RGB.")
-        rgb = np.dstack(
-            [src.GetRasterBand(i).ReadAsArray() for i in (1, 2, 3)]
-        ).astype(np.float32)
+        spatial_ref = src.GetSpatialRef()
+        try:
+            linear_units_to_metre = float(spatial_ref.GetLinearUnits()) if spatial_ref else 0.0
+        except (TypeError, ValueError):
+            linear_units_to_metre = 0.0
+        if (
+            spatial_ref is None
+            or not spatial_ref.IsProjected()
+            or abs(linear_units_to_metre - 1.0) > 1e-6
+        ):
+            src = None
+            raise QgsProcessingException(
+                "Phân loại truyền thống yêu cầu raster có CRS chiếu và đơn vị mét."
+            )
+        geotransform = src.GetGeoTransform(can_return_null=True)
+        if geotransform is None:
+            src = None
+            raise QgsProcessingException(
+                "Raster không có GeoTransform địa lý; hãy georeference ảnh trước khi phân loại."
+            )
 
-        flat = rgb.reshape(-1, 3)
+        width = int(src.RasterXSize)
+        height = int(src.RasterYSize)
+        sample_scale = math.sqrt(SAMPLE_PX / float(max(width * height, 1)))
+        sample_width = min(width, max(1, int(width * sample_scale)))
+        sample_height = min(height, max(1, SAMPLE_PX // sample_width))
+        sample_rgb = np.dstack(
+            [
+                src.GetRasterBand(index).ReadAsArray(
+                    buf_xsize=sample_width,
+                    buf_ysize=sample_height,
+                )
+                for index in (1, 2, 3)
+            ]
+        ).astype(np.float32, copy=False)
+        sample_valid = np.logical_and.reduce(
+            [
+                src.GetRasterBand(index)
+                .GetMaskBand()
+                .ReadAsArray(buf_xsize=sample_width, buf_ysize=sample_height) > 0
+                for index in (1, 2, 3)
+            ]
+        )
+        valid_samples = sample_rgb[sample_valid]
+        if valid_samples.size == 0:
+            src = None
+            raise QgsProcessingException(
+                "Raster không có pixel RGB hợp lệ sau khi áp dụng NoData/alpha mask."
+            )
+
         rng = np.random.default_rng(20260829)
-        n = min(SAMPLE_PX, flat.shape[0])
-        sample = flat[rng.choice(flat.shape[0], size=n, replace=False)]
-        feedback.pushInfo(f"Phân cụm {k} lớp trên {n} điểm ảnh mẫu.")
+        n = min(SAMPLE_PX, len(valid_samples))
+        sample = valid_samples[
+            rng.choice(len(valid_samples), size=n, replace=False)
+        ]
+        feedback.pushInfo(f"Phân cụm {k} lớp trên {n} điểm ảnh hợp lệ được lấy mẫu.")
         centers = kmeans_centers(sample, k)
         if feedback.isCanceled():
+            src = None
             raise QgsProcessingException("Đã hủy.")
 
-        labels = assign_labels(rgb, centers)
-        cage, water, lum, counts, cum = split_classes(labels, centers, margin, cap)
+        block_count = math.ceil(height / ROW_BLOCK) * math.ceil(width / COL_BLOCK)
+        class_counts = np.zeros(k, dtype=np.int64)
+        completed = 0
+        # Pass 1: count classes over the entire scene without keeping labels in RAM.
+        for yoff in range(0, height, ROW_BLOCK):
+            win_height = min(ROW_BLOCK, height - yoff)
+            for xoff in range(0, width, COL_BLOCK):
+                if feedback.isCanceled():
+                    src = None
+                    raise QgsProcessingException("Đã hủy trong khi thống kê lớp.")
+                win_width = min(COL_BLOCK, width - xoff)
+                rgb = _read_rgb_window(src, xoff, yoff, win_width, win_height)
+                valid = _read_valid_window(src, xoff, yoff, win_width, win_height)
+                if valid.any():
+                    labels = assign_labels(rgb, centers)
+                    class_counts += np.bincount(
+                        labels[valid].astype(np.int64) - 1,
+                        minlength=k,
+                    )
+                completed += 1
+                feedback.setProgress(int(45 * completed / max(block_count, 1)))
+
+        cage, water, lum, counts, cum = split_classes_from_counts(
+            class_counts, centers, margin, cap
+        )
         for c in range(k):
             feedback.pushInfo(
                 "  lớp %2d: độ sáng %6.1f · %6.2f %% diện tích%s"
-                % (c + 1, float(lum[c]), 100.0 * counts[c] / max(1, counts.sum()),
-                   "  <- lồng bè" if (c + 1) in cage else "")
+                % (
+                    c + 1,
+                    float(lum[c]),
+                    100.0 * counts[c] / max(1, counts.sum()),
+                    "  <- lồng bè" if (c + 1) in cage else "",
+                )
             )
         if not cage:
             feedback.reportError(
@@ -197,15 +306,50 @@ class Spot6ClassifyAlgorithm(Spot6Algorithm):
 
         drv = gdal.GetDriverByName("GTiff")
         dst = drv.Create(
-            out_path, src.RasterXSize, src.RasterYSize, 1, gdal.GDT_Byte,
-            options=["COMPRESS=DEFLATE", "TILED=YES"],
+            out_path,
+            width,
+            height,
+            1,
+            gdal.GDT_Byte,
+            options=["COMPRESS=DEFLATE", "TILED=YES", "BIGTIFF=IF_SAFER"],
         )
-        dst.SetGeoTransform(src.GetGeoTransform())
+        if dst is None:
+            src = None
+            raise QgsProcessingException("Không tạo được raster phân lớp đầu ra.")
+        dst.SetGeoTransform(geotransform)
         dst.SetProjection(src.GetProjection())
-        dst.GetRasterBand(1).WriteArray(labels)
-        dst.FlushCache()
-        dst = None
-        src = None
+        output_band = dst.GetRasterBand(1)
+        output_band.SetNoDataValue(0)
+
+        try:
+            # Pass 2: classify and write bounded windows; invalid pixels remain NoData=0.
+            for yoff in range(0, height, ROW_BLOCK):
+                win_height = min(ROW_BLOCK, height - yoff)
+                for xoff in range(0, width, COL_BLOCK):
+                    if feedback.isCanceled():
+                        raise QgsProcessingException("Đã hủy khi đang ghi raster phân lớp.")
+                    win_width = min(COL_BLOCK, width - xoff)
+                    rgb = _read_rgb_window(src, xoff, yoff, win_width, win_height)
+                    valid = _read_valid_window(src, xoff, yoff, win_width, win_height)
+                    labels = assign_labels(rgb, centers)
+                    labels[~valid] = 0
+                    output_band.WriteArray(labels, xoff, yoff)
+                    completed += 1
+                    feedback.setProgress(
+                        45 + int(55 * (completed - block_count) / max(block_count, 1))
+                    )
+            dst.FlushCache()
+        except Exception:
+            dst = None
+            src = None
+            try:
+                Path(out_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        finally:
+            dst = None
+            src = None
 
         return {
             self.OUTPUT: out_path,

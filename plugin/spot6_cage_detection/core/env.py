@@ -12,6 +12,7 @@ import os
 import queue
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 from . import install_identity, release
@@ -221,13 +222,35 @@ def clean_subprocess_env() -> dict:
     return e
 
 
-def run_external(
-    python_exe, script: Path, args: list, feedback=None, cwd: Path | None = None
-) -> int:
-    """Chay script bang runtime ngoai QGIS, stream stdout ve feedback.
+def _stop_external_process(proc: subprocess.Popen) -> None:
+    """Terminate a worker gracefully, then kill it if it ignores termination."""
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=10)
 
-    Script co the in 'PROGRESS <0-100>' de cap nhat thanh tien trinh.
+
+def run_external(
+    python_exe,
+    script: Path,
+    args: list,
+    feedback=None,
+    cwd: Path | None = None,
+    timeout_seconds: float = 6 * 60 * 60,
+) -> int:
+    """Run the isolated AI worker with responsive cancellation and a hard timeout.
+
+    Return -1 when cancelled and -2 when the worker exceeds its time budget.
     """
+    if timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be greater than zero")
     cmd = [str(python_exe), "-u", str(script)] + [str(a) for a in args]
     proc = subprocess.Popen(
         cmd,
@@ -241,8 +264,6 @@ def run_external(
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
 
-    # Doc stdout o luong rieng: neu script im lang vai phut (nap model, xu ly tile)
-    # model) se lam nut Cancel khong phan hoi cho den khi co dong tiep theo.
     lines: queue.Queue = queue.Queue()
 
     def _pump(stream):
@@ -255,30 +276,42 @@ def run_external(
 
     reader = threading.Thread(target=_pump, args=(proc.stdout,), daemon=True)
     reader.start()
+    started = time.monotonic()
 
-    while True:
-        try:
-            raw = lines.get(timeout=0.2)
-        except queue.Empty:
-            if feedback is not None and feedback.isCanceled():
-                proc.terminate()
-                proc.wait(timeout=10)
-                return -1
-            continue
-        if raw is None:
-            break
-        line = raw.rstrip()
-        if not line or feedback is None:
-            continue
-        if line.startswith("PROGRESS "):
+    try:
+        while True:
             try:
-                feedback.setProgress(float(line.split()[1]))
+                raw = lines.get(timeout=0.2)
+            except queue.Empty:
+                if feedback is not None and feedback.isCanceled():
+                    _stop_external_process(proc)
+                    return -1
+                if time.monotonic() - started >= timeout_seconds:
+                    _stop_external_process(proc)
+                    return -2
                 continue
-            except (ValueError, IndexError):
-                pass  # khong phai dong PROGRESS hop le -> in nhu log thuong
-        feedback.pushInfo(line)
-        if feedback.isCanceled():
-            proc.terminate()
-            proc.wait(timeout=10)
-            return -1
-    return proc.wait()
+
+            if raw is None:
+                break
+            line = raw.rstrip()
+            if not line or feedback is None:
+                continue
+            if line.startswith("PROGRESS "):
+                try:
+                    feedback.setProgress(float(line.split()[1]))
+                    continue
+                except (ValueError, IndexError):
+                    pass
+            feedback.pushInfo(line)
+            if feedback.isCanceled():
+                _stop_external_process(proc)
+                return -1
+
+        remaining = max(0.1, timeout_seconds - (time.monotonic() - started))
+        try:
+            return proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            _stop_external_process(proc)
+            return -2
+    finally:
+        reader.join(timeout=1)

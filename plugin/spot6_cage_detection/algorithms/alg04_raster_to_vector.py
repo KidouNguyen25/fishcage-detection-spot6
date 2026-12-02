@@ -207,6 +207,28 @@ class Spot6RasterToVectorAlgorithm(Spot6Algorithm):
                 "Could not open the raster source with GDAL. Use a local raster path."
             )
 
+        spatial_ref = dataset.GetSpatialRef()
+        try:
+            linear_units_to_metre = float(spatial_ref.GetLinearUnits()) if spatial_ref else 0.0
+        except (TypeError, ValueError):
+            linear_units_to_metre = 0.0
+        if (
+            spatial_ref is None
+            or not spatial_ref.IsProjected()
+            or abs(linear_units_to_metre - 1.0) > 1e-6
+        ):
+            dataset = None
+            raise QgsProcessingException(
+                "Bước 04 yêu cầu raster có CRS chiếu và đơn vị mét. "
+                "Hãy chuyển raster sang CRS mét trước khi polygon hóa."
+            )
+        geotransform = dataset.GetGeoTransform(can_return_null=True)
+        if geotransform is None:
+            dataset = None
+            raise QgsProcessingException(
+                "Raster không có GeoTransform địa lý; hãy georeference ảnh trước khi polygon hóa."
+            )
+
         band_count = int(getattr(dataset, "RasterCount", 0) or 0)
         band = dataset.GetRasterBand(1) if band_count == 1 else None
         data_type_name = gdal.GetDataTypeName(band.DataType) if band is not None else ""
@@ -223,7 +245,6 @@ class Spot6RasterToVectorAlgorithm(Spot6Algorithm):
         if labels is None:
             raise QgsProcessingException("Could not read the raster band into memory.")
 
-        geotransform = dataset.GetGeoTransform()
         projection = dataset.GetProjection()
         nodata = band.GetNoDataValue()
 

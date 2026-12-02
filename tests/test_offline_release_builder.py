@@ -22,6 +22,20 @@ def _write(path: Path, body: bytes | str) -> None:
     path.write_bytes(body if isinstance(body, bytes) else body.encode("utf-8"))
 
 
+def _make_plugin_tree(plugin: Path, edition: str = "ai") -> Path:
+    required = (
+        builder.TRADITIONAL_PLUGIN_FILES
+        if edition == "traditional"
+        else builder.AI_PLUGIN_FILES
+    )
+    for relative in required:
+        if relative == "metadata.txt":
+            _write(plugin / relative, "[general]\nversion=0.6.0\n")
+        else:
+            _write(plugin / relative, f"# test fixture: {relative}\n")
+    return plugin
+
+
 def test_builder_creates_verifiable_payload_and_recovery_cache(tmp_path, monkeypatch):
     """The shipping tree must be self-contained and repairable without a network."""
     plugin = tmp_path / "plugin" / "spot6_cage_detection"
@@ -31,8 +45,7 @@ def test_builder_creates_verifiable_payload_and_recovery_cache(tmp_path, monkeyp
     config = tmp_path / "spot6_v3.yaml"
     smoke_fixture = tmp_path / "spot6_hai_phong_positive_1024.tif"
     output = tmp_path / "release"
-    _write(plugin / "plugin.py", "PLUGIN")
-    _write(plugin / "core" / "env.py", "ENV")
+    _make_plugin_tree(plugin, "ai")
     _write(runtime / "python.exe", b"PYTHON")
     _write(weights, b"MODEL")
     _write(
@@ -90,6 +103,8 @@ def test_builder_creates_verifiable_payload_and_recovery_cache(tmp_path, monkeyp
     } <= manifest.keys()
     assert manifest["model"]["id"] == "spot6_human_v3"
     assert manifest["model"]["weights"] == "models/spot6_human_v3/best.pt"
+    assert "installer/online_runtime.ps1" not in manifest["owned_files"]
+    assert "installer/online_runtime.json" not in manifest["owned_files"]
     assert (result.payload_data / "models" / "spot6_human_v3" / "best.pt").read_bytes() == b"MODEL"
     assert (result.recovery_data / "models" / "spot6_human_v3" / "best.pt").read_bytes() == b"MODEL"
     assert (result.payload_data / "smoke" / smoke_fixture.name).read_bytes() == b"GEOTIFF"
@@ -107,6 +122,46 @@ def test_builder_creates_verifiable_payload_and_recovery_cache(tmp_path, monkeyp
         )
         == []
     )
+
+
+def test_online_ai_release_tracks_its_hash_pinned_bootstrap_files(tmp_path):
+    plugin = _make_plugin_tree(tmp_path / "plugin" / "spot6_cage_detection", "ai")
+    weights = tmp_path / "best.pt"
+    model_json = tmp_path / "model.json"
+    config = tmp_path / "spot6_model.yaml"
+    _write(weights, b"MODEL")
+    _write(
+        model_json,
+        json.dumps(
+            {
+                "model_version": "spot6_online_test",
+                "preprocess": {
+                    "normalize": {"mode": "percentile", "p_low": 2, "p_high": 98},
+                    "channel_order": "bgr",
+                    "resample": "INTER_CUBIC",
+                    "out_size": 1024,
+                },
+            }
+        ),
+    )
+    _write(config, "version: {config: online-test}\n")
+
+    result = builder.assemble_release(
+        output_dir=tmp_path / "online-release",
+        plugin_source=plugin,
+        runtime_source=None,
+        weights=weights,
+        model_json=model_json,
+        config=config,
+        online=True,
+        release_id="spot6-online-test",
+        allow_dirty=True,
+    )
+
+    manifest = release.load_release_manifest(result.manifest_path)
+    assert manifest["distribution"]["runtime"] == "cpu-online"
+    assert "installer/online_runtime.ps1" in manifest["owned_files"]
+    assert "installer/online_runtime.json" in manifest["owned_files"]
 
 
 def test_builder_rejects_model_without_preprocess_contract(tmp_path):
@@ -134,6 +189,16 @@ def test_builder_rejects_model_without_preprocess_contract(tmp_path):
             status="PILOT_UNVALIDATED",
             allow_dirty=True,
         )
+
+
+def test_builder_rejects_incomplete_plugin_source(tmp_path):
+    plugin = tmp_path / "plugin" / "spot6_cage_detection"
+    _make_plugin_tree(plugin, "ai")
+    (plugin / "core" / "qc_matching.py").unlink()
+    identity = builder.release_contract.identity_for_edition("ai", parallel=False)
+
+    with pytest.raises(builder.ReleaseBuildError, match="qc_matching.py"):
+        builder._copy_plugin(plugin, tmp_path / "payload", "ai", identity)
 
 
 def test_builder_refuses_runtime_that_is_not_cpu_only(tmp_path, monkeypatch):
@@ -177,7 +242,7 @@ def test_builder_copies_nested_runtime_paths_that_exceed_windows_legacy_limit(
     model_json = tmp_path / "model.json"
     config = tmp_path / "spot6_v3.yaml"
     output = tmp_path / "release"
-    _write(plugin / "plugin.py", "PLUGIN")
+    _make_plugin_tree(plugin, "ai")
     _write(runtime / "python.exe", b"PYTHON")
     nested_name = "a" * max(1, min(200, 220 - len(str(runtime))))
     nested_file = runtime / "Lib" / "site-packages" / nested_name
@@ -233,7 +298,7 @@ def test_builder_excludes_windows_desktop_ini_from_payload_and_manifest(
     model_json = tmp_path / "model.json"
     config = tmp_path / "spot6_v3.yaml"
     output = tmp_path / "release"
-    _write(plugin / "plugin.py", "PLUGIN")
+    _make_plugin_tree(plugin, "ai")
     _write(runtime / "python.exe", b"PYTHON")
     _write(runtime / "DLLs" / "desktop.ini", b"[.ShellClassInfo]\n")
     _write(weights, b"MODEL")
@@ -302,8 +367,7 @@ def test_runtime_copy_drops_torch_headers_without_touching_lookalike_paths(tmp_p
 def test_traditional_builder_creates_payload_without_ai_inputs(tmp_path):
     """Traditional setup must not require or copy an AI runtime/model."""
     plugin = tmp_path / "plugin" / "spot6_cage_detection"
-    _write(plugin / "plugin.py", "PLUGIN")
-    _write(plugin / "metadata.txt", "[general]\nversion=0.6.0\n")
+    _make_plugin_tree(plugin, "traditional")
 
     result = builder.assemble_release(
         output_dir=tmp_path / "traditional",
@@ -359,6 +423,7 @@ def test_manifest_accepts_traditional_without_model(tmp_path):
 
 def test_traditional_builder_rewrites_ai_only_catalog_copy(tmp_path):
     plugin = tmp_path / "plugin" / "spot6_cage_detection"
+    _make_plugin_tree(plugin, "traditional")
     _write(
         plugin / "metadata.txt",
         "[general]\n"

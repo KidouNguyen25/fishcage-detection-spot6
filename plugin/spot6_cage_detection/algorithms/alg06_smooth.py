@@ -11,6 +11,7 @@ from qgis.core import (
 )
 
 from .base import Spot6Algorithm
+from ..core.geo_contract import is_projected_metre_crs
 
 
 class Spot6SmoothAlgorithm(Spot6Algorithm):
@@ -96,6 +97,10 @@ class Spot6SmoothAlgorithm(Spot6Algorithm):
         source = self.parameterAsSource(parameters, self.INPUT, context)
         if source is None:
             raise QgsProcessingException("Vui lòng chọn lớp đầu vào.")
+        if not is_projected_metre_crs(source.sourceCrs()):
+            raise QgsProcessingException(
+                "Bước 06 yêu cầu lớp vector có CRS chiếu theo mét để áp dụng dung sai làm mượt."
+            )
 
         smoothing_method = self.parameterAsEnum(parameters, self.SMOOTHING_METHOD, context)
         simplify_tol = self.parameterAsDouble(parameters, self.SIMPLIFY_TOL, context)

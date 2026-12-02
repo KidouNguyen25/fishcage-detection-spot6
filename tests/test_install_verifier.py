@@ -74,11 +74,22 @@ def test_verifier_rejects_tampered_managed_data(tmp_path):
         verify_install.verify_data(data)
 
 
-def test_verifier_rejects_manifest_path_traversal(tmp_path):
-    data, qgis = _make_install(tmp_path)
+@pytest.mark.parametrize(
+    "unsafe_path",
+    [
+        "../escape.bin",
+        r"..\\escape.bin",
+        r"C:\\Windows\\system.ini",
+        "C:/Windows/system.ini",
+        r"\\\\server\\share\\payload.bin",
+        "folder/payload.bin:stream",
+    ],
+)
+def test_verifier_rejects_unsafe_cross_platform_manifest_paths(tmp_path, unsafe_path):
+    data, _qgis = _make_install(tmp_path)
     manifest_path = data / "release_manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["managed_files"]["data"] = {"../escape.bin": "0" * 64}
+    manifest["managed_files"]["data"] = {unsafe_path: "0" * 64}
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
     with pytest.raises(verify_install.InstallVerificationError, match="Unsafe managed file path"):

@@ -160,6 +160,10 @@ class Spot6DetectAlgorithm(Spot6Algorithm):
             ],
             feedback,
         )
+        if rc == -1:
+            raise QgsProcessingException("Đã hủy tác vụ YOLO.")
+        if rc == -2:
+            raise QgsProcessingException("YOLO vượt quá thời gian xử lý tối đa 6 giờ và đã bị dừng.")
         if rc != 0:
             raise QgsProcessingException(f"YOLO detect thất bại (exit {rc}).")
 

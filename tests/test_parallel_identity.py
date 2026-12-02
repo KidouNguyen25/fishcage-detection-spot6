@@ -25,6 +25,17 @@ def _write(path: Path, body: str = "x") -> None:
     path.write_text(body, encoding="utf-8")
 
 
+def _make_traditional_plugin_tree(plugin: Path) -> Path:
+    for relative in builder.TRADITIONAL_PLUGIN_FILES:
+        body = (
+            "[general]\nname=SPOT6 Cage Detection\n"
+            if relative == "metadata.txt"
+            else f"# test fixture: {relative}\n"
+        )
+        _write(plugin / relative, body)
+    return plugin
+
+
 def test_parallel_identity_map_has_distinct_plugin_provider_and_data_roots():
     ai = release_contract.identity_for_edition("ai", parallel=True)
     traditional = release_contract.identity_for_edition("traditional", parallel=True)
@@ -49,10 +60,7 @@ def test_legacy_identity_remains_unchanged():
 
 
 def test_parallel_builder_stamps_identity_and_uses_variant_plugin_folder(tmp_path, monkeypatch):
-    plugin = tmp_path / "plugin"
-    _write(plugin / "metadata.txt", "[general]\nname=SPOT6 Cage Detection\n")
-    _write(plugin / "plugin.py", "PLUGIN\n")
-    _write(plugin / "core" / "env.py", "ENV\n")
+    plugin = _make_traditional_plugin_tree(tmp_path / "plugin")
     monkeypatch.setattr(
         builder,
         "build_provenance",

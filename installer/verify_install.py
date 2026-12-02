@@ -36,10 +36,13 @@ def _load_manifest(app_root: Path) -> dict:
 
 
 def _safe_child(root: Path, relative: str) -> Path:
-    if not isinstance(relative, str) or not relative.strip():
+    if not isinstance(relative, str) or not relative.strip() or "\\x00" in relative:
         raise InstallVerificationError("Managed file path must be non-empty text")
-    normalized = relative.replace("\\", "/")
-    posix = PurePosixPath(normalized)
+    # Manifest paths are POSIX-only. Reject Windows separators, drive paths,
+    # UNC roots and NTFS alternate data streams rather than normalizing them.
+    if "\\" in relative or ":" in relative:
+        raise InstallVerificationError(f"Unsafe managed file path: {relative!r}")
+    posix = PurePosixPath(relative)
     windows = PureWindowsPath(relative)
     if (
         posix.is_absolute()

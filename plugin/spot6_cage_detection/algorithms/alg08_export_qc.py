@@ -14,6 +14,7 @@ from qgis.core import (
     QgsFeature,
     QgsField,
     QgsFields,
+    QgsGeometry,
     QgsProcessing,
     QgsProcessingException,
     QgsProcessingParameterFeatureSink,
@@ -21,11 +22,15 @@ from qgis.core import (
     QgsProcessingParameterFileDestination,
     QgsProcessingParameterNumber,
     QgsProcessingParameterVectorLayer,
+    QgsSpatialIndex,
+    QgsCoordinateTransform,
     QgsVectorLayer,
     QgsWkbTypes,
 )
 from qgis.PyQt.QtCore import QVariant
 
+from ..core.geo_contract import is_projected_metre_crs
+from ..core.qc_matching import optimal_iou_matching
 from .base import Spot6Algorithm
 
 UNVERIFIED = "UNVERIFIED_WITHOUT_REFERENCE_LABELS"
@@ -98,6 +103,10 @@ class Spot6ExportQcAlgorithm(Spot6Algorithm):
         source = self.parameterAsSource(parameters, self.INPUT, context)
         if source is None:
             raise QgsProcessingException("Cần lớp lồng bè đầu vào.")
+        if not is_projected_metre_crs(source.sourceCrs()):
+            raise QgsProcessingException(
+                "Bước 08 yêu cầu lớp kết quả có CRS chiếu theo mét để báo cáo diện tích m²."
+            )
         iou_thr = self.parameterAsDouble(parameters, self.IOU, context)
         report_path = Path(self.parameterAsFileOutput(parameters, self.REPORT, context))
 
@@ -129,6 +138,8 @@ class Spot6ExportQcAlgorithm(Spot6Algorithm):
         areas = []
         size_hist = {}
         geoms = []
+        input_feature_count = source.featureCount()
+        invalid_geometry_count = 0
         has_size_cls = fields.indexFromName("size_cls") >= 0
         for feature in source.getFeatures():
             if feedback.isCanceled():
@@ -137,6 +148,7 @@ class Spot6ExportQcAlgorithm(Spot6Algorithm):
                 raise QgsProcessingException("Đã hủy: không ghi đè kết quả QC trước đó.")
             geometry = feature.geometry()
             if geometry is None or geometry.isEmpty():
+                invalid_geometry_count += 1
                 continue
             areas.append(float(geometry.area()))
             geoms.append(geometry)
@@ -162,27 +174,31 @@ class Spot6ExportQcAlgorithm(Spot6Algorithm):
                     out.setAttribute(name, str(value))
             sink.addFeature(out)
 
-        if not areas:
-            sink = None
-            self._remove_staged_output(staged_output)
-            raise QgsProcessingException("Lớp đầu vào không có đối tượng hợp lệ.")
-
         areas_sorted = sorted(areas)
         n = len(areas_sorted)
         stats = {
+            "input_feature_count": input_feature_count,
+            "invalid_geometry_count": invalid_geometry_count,
             "count": n,
             "area_total_m2": round(sum(areas_sorted), 2),
-            "area_min_m2": round(areas_sorted[0], 2),
-            "area_max_m2": round(areas_sorted[-1], 2),
-            "area_mean_m2": round(sum(areas_sorted) / n, 2),
-            "area_median_m2": round(statistics.median(areas_sorted), 2),
+            "area_min_m2": round(areas_sorted[0], 2) if n else None,
+            "area_max_m2": round(areas_sorted[-1], 2) if n else None,
+            "area_mean_m2": round(sum(areas_sorted) / n, 2) if n else 0.0,
+            "area_median_m2": round(statistics.median(areas_sorted), 2) if n else 0.0,
         }
 
         evaluation = {"status": UNVERIFIED}
         reference = self.parameterAsVectorLayer(parameters, self.REFERENCE, context)
         if reference is not None:
             try:
-                evaluation = self._evaluate(geoms, reference, iou_thr, feedback)
+                evaluation = self._evaluate(
+                    geoms,
+                    reference,
+                    iou_thr,
+                    feedback,
+                    source.sourceCrs(),
+                    context.transformContext(),
+                )
             except QgsProcessingException:
                 sink = None
                 self._remove_staged_output(staged_output)
@@ -201,6 +217,14 @@ class Spot6ExportQcAlgorithm(Spot6Algorithm):
             "evaluation": evaluation,
             "release": provenance,
         }
+        result_status = (
+            "DETECTIONS_FOUND"
+            if n
+            else "NO_DETECTIONS"
+            if input_feature_count == 0
+            else "NO_VALID_GEOMETRY"
+        )
+        report["result_status"] = result_status
 
         # Flush and commit the GeoPackage first. A failed commit therefore leaves
         # the previous report untouched rather than pairing it with an old GPKG.
@@ -225,6 +249,14 @@ class Spot6ExportQcAlgorithm(Spot6Algorithm):
         self._write_text_atomically(txt_path, self._as_text(report))
 
         feedback.pushInfo(f"Số lồng bè: {n}, tổng diện tích {stats['area_total_m2']} m2")
+        if result_status == "NO_DETECTIONS":
+            feedback.pushInfo("Không phát hiện lồng bè; đã xuất lớp kết quả rỗng và báo cáo QC.")
+        elif result_status == "NO_VALID_GEOMETRY":
+            feedback.reportError(
+                "Lớp đầu vào có feature nhưng không có hình học hợp lệ; "
+                "đã xuất lớp rỗng với trạng thái NO_VALID_GEOMETRY.",
+                fatalError=False,
+            )
         if evaluation.get("status") == UNVERIFIED:
             feedback.reportError(
                 "CHÚ Ý: không có lớp tham chiếu nên KHÔNG có độ chính xác. "
@@ -263,7 +295,7 @@ class Spot6ExportQcAlgorithm(Spot6Algorithm):
     @staticmethod
     def _validate_committed_vector(path: Path):
         layer = QgsVectorLayer(str(path), path.stem, "ogr")
-        if not layer.isValid() or layer.featureCount() <= 0:
+        if not layer.isValid():
             raise QgsProcessingException(f"GPKG sau khi ghi không mở lại được: {path}")
 
     @staticmethod
@@ -303,46 +335,87 @@ class Spot6ExportQcAlgorithm(Spot6Algorithm):
         }
 
     @staticmethod
-    def _evaluate(geoms, reference, iou_thr, feedback):
-        ref_geoms = [
-            f.geometry()
-            for f in reference.getFeatures()
-            if f.geometry() is not None and not f.geometry().isEmpty()
-        ]
-        if not ref_geoms:
-            return {"status": UNVERIFIED, "note": "Lớp tham chiếu rỗng."}
+    def _evaluate(
+        geoms,
+        reference,
+        iou_thr,
+        feedback,
+        target_crs,
+        transform_context,
+    ):
+        if not reference.crs().isValid() or not target_crs.isValid():
+            raise QgsProcessingException(
+                "Không thể tính QC: lớp kết quả và lớp tham chiếu phải có CRS hợp lệ."
+            )
 
-        # Ghep cap tham lam theo IoU giam dan: moi nhan tay chi khop mot detection.
-        pairs = []
-        for di, det in enumerate(geoms):
+        transform = None
+        if reference.crs() != target_crs:
+            try:
+                transform = QgsCoordinateTransform(
+                    reference.crs(), target_crs, transform_context
+                )
+            except Exception as exc:
+                raise QgsProcessingException(
+                    f"Không tạo được phép chuyển CRS cho lớp tham chiếu: {exc}"
+                ) from exc
+
+        # Reproject the reference geometries before building the spatial index.
+        reference_index = QgsSpatialIndex()
+        ref_geoms = {}
+        for reference_feature in reference.getFeatures():
             if feedback.isCanceled():
                 raise QgsProcessingException("Đã hủy: không ghi đè kết quả QC trước đó.")
-            det_bbox = det.boundingBox()
-            for ri, ref in enumerate(ref_geoms):
-                if not det_bbox.intersects(ref.boundingBox()):
-                    continue
-                inter = det.intersection(ref)
-                if inter is None or inter.isEmpty():
-                    continue
-                inter_area = inter.area()
-                union = det.area() + ref.area() - inter_area
-                if union <= 0:
-                    continue
-                iou = inter_area / union
-                if iou >= iou_thr:
-                    pairs.append((iou, di, ri))
-        pairs.sort(reverse=True)
-
-        used_det, used_ref, ious = set(), set(), []
-        for iou, di, ri in pairs:
-            if feedback.isCanceled():
-                raise QgsProcessingException("Đã hủy: không ghi đè kết quả QC trước đó.")
-            if di in used_det or ri in used_ref:
+            geometry = reference_feature.geometry()
+            if geometry is None or geometry.isEmpty():
                 continue
-            used_det.add(di)
-            used_ref.add(ri)
-            ious.append(iou)
+            geometry = QgsGeometry(geometry)
+            if transform is not None:
+                try:
+                    result = geometry.transform(transform)
+                except Exception as exc:
+                    raise QgsProcessingException(
+                        f"Không chuyển được CRS hình học tham chiếu: {exc}"
+                    ) from exc
+                if result != 0:
+                    raise QgsProcessingException(
+                        "Không chuyển được CRS hình học tham chiếu; QC bị hủy."
+                    )
+            indexed_feature = QgsFeature()
+            indexed_feature.setId(len(ref_geoms))
+            indexed_feature.setGeometry(geometry)
+            if reference_index.addFeature(indexed_feature):
+                ref_geoms[indexed_feature.id()] = geometry
 
+        if not ref_geoms:
+            return {"status": UNVERIFIED, "note": "Lớp tham chiếu rỗng hoặc không có hình học hợp lệ."}
+
+        edges = []
+        for detection_index, detection in enumerate(geoms):
+            if feedback.isCanceled():
+                raise QgsProcessingException("Đã hủy: không ghi đè kết quả QC trước đó.")
+            detection_area = detection.area()
+            if detection_area <= 0:
+                continue
+            for reference_index_id in reference_index.intersects(detection.boundingBox()):
+                reference_geometry = ref_geoms[reference_index_id]
+                intersection = detection.intersection(reference_geometry)
+                if intersection is None or intersection.isEmpty():
+                    continue
+                intersection_area = intersection.area()
+                union_area = detection_area + reference_geometry.area() - intersection_area
+                if union_area <= 0:
+                    continue
+                iou = intersection_area / union_area
+                if iou >= iou_thr:
+                    edges.append((detection_index, reference_index_id, iou))
+
+        matches = optimal_iou_matching(
+            len(geoms),
+            len(ref_geoms),
+            edges,
+            iou_thr,
+        )
+        ious = [match[2] for match in matches]
         tp = len(ious)
         fp = len(geoms) - tp
         fn = len(ref_geoms) - tp

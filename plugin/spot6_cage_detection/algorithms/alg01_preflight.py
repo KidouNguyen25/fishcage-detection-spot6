@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import math
 from pathlib import Path
 
 from qgis.core import (
@@ -106,23 +107,62 @@ class Spot6PreflightAlgorithm(Spot6Algorithm):
         ds = gdal.Open(src_path)
         if ds is None:
             raise QgsProcessingException(f"GDAL không mở được ảnh: {src_path}")
-        gt = ds.GetGeoTransform()
+        gt = ds.GetGeoTransform(can_return_null=True)
+        if gt is None:
+            ds = None
+            raise QgsProcessingException(
+                "Raster không có GeoTransform địa lý; hãy georeference ảnh trước khi xử lý."
+            )
         srs = ds.GetSpatialRef()
-        epsg = srs.GetAuthorityCode(None) if srs else None
-        gsd = abs(gt[1])
+        if srs is None or not srs.IsProjected():
+            ds = None
+            raise QgsProcessingException(
+                "Raster phải có CRS chiếu hợp lệ. Không xử lý trực tiếp CRS địa lý (kinh/vĩ độ) "
+                "vì diện tích, khoảng cách và tile sẽ sai đơn vị."
+            )
+        try:
+            linear_units_to_metre = float(srs.GetLinearUnits())
+        except (TypeError, ValueError):
+            linear_units_to_metre = 0.0
+        if not math.isfinite(linear_units_to_metre) or not math.isclose(
+            linear_units_to_metre, 1.0, rel_tol=0.0, abs_tol=1e-6
+        ):
+            ds = None
+            raise QgsProcessingException(
+                "SPOT6 hiện yêu cầu CRS chiếu có đơn vị mét. Hãy chuyển raster từ feet/đơn vị "
+                "khác sang CRS mét trước khi chạy."
+            )
+
+        crs_authority = srs.GetAuthorityName(None)
+        crs_authority_code = srs.GetAuthorityCode(None)
+        epsg = (
+            crs_authority_code
+            if str(crs_authority or "").upper() == "EPSG"
+            else None
+        )
+        pixel_width_m = math.hypot(float(gt[1]), float(gt[4]))
+        pixel_height_m = math.hypot(float(gt[2]), float(gt[5]))
+        pixel_area_m2 = abs(float(gt[1]) * float(gt[5]) - float(gt[2]) * float(gt[4]))
+        if (
+            not all(math.isfinite(value) for value in (pixel_width_m, pixel_height_m, pixel_area_m2))
+            or pixel_width_m <= 0
+            or pixel_height_m <= 0
+            or pixel_area_m2 <= 0
+        ):
+            ds = None
+            raise QgsProcessingException("GeoTransform của raster không hợp lệ hoặc pixel có diện tích bằng 0.")
+        gsd = math.sqrt(pixel_area_m2)
 
         warnings = []
-        if srs is None:
-            warnings.append("Raster không có CRS - kết quả sẽ sai vị trí.")
-        elif srs.IsGeographic():
+        if epsg is None:
             warnings.append(
-                "CRS là kinh/vĩ độ (geographic) - cần CRS mét (UTM/VN2000) "
-                "vì các bước sau đo diện tích theo mét."
+                "CRS chiếu theo mét nhưng không có mã EPSG. Kết quả sẽ giữ CRS WKT gốc; "
+                "hãy xác nhận CRS này đúng với dữ liệu nguồn."
             )
-        elif epsg is None:
+        if max(pixel_width_m, pixel_height_m) / min(pixel_width_m, pixel_height_m) > 1.05:
             warnings.append(
-                "CRS có đơn vị mét nhưng không mang mã EPSG (projection tùy biến). "
-                "Nên gán CRS chuẩn (VD VN2000 múi 105.75) trước khi xuất kết quả."
+                "Pixel không vuông (chênh lệch kích thước trục trên 5%). Pipeline sẽ tính "
+                "tile theo riêng kích thước pixel X/Y."
             )
 
         band1 = ds.GetRasterBand(1)
@@ -157,10 +197,26 @@ class Spot6PreflightAlgorithm(Spot6Algorithm):
                 f"({gsd:.2f} m vs {MODEL_GSD:.2f} m). Kết quả cần được rà soát thủ công."
             )
 
-        has_alpha = ds.RasterCount >= 4
-        nodata = band1.GetNoDataValue()
-        if input_kind == KIND_IMAGE and not has_alpha and nodata is None:
-            warnings.append("Không có alpha band/nodata - vùng nền đen có thể bị quét thừa.")
+        alpha_band = None
+        nodata_by_band = []
+        mask_available = False
+        for band_index in range(1, ds.RasterCount + 1):
+            candidate_band = ds.GetRasterBand(band_index)
+            nodata_by_band.append(candidate_band.GetNoDataValue())
+            if band_index <= 3:
+                mask_flags = candidate_band.GetMaskFlags()
+                if mask_flags != gdal.GMF_ALL_VALID:
+                    mask_available = True
+            if candidate_band.GetColorInterpretation() == gdal.GCI_AlphaBand:
+                alpha_band = band_index
+        has_alpha = alpha_band is not None
+        nodata = nodata_by_band[0] if nodata_by_band else None
+        has_validity_mask = has_alpha or any(value is not None for value in nodata_by_band) or mask_available
+        if input_kind == KIND_IMAGE and not has_validity_mask:
+            warnings.append(
+                "Raster không khai báo NoData, alpha hoặc mask hợp lệ. Pipeline sẽ không tự "
+                "coi pixel RGB=0 là nền; hãy kiểm tra và thiết lập mask/NoData trước khi chạy."
+            )
 
         py = env.venv_python() if needs_ai else None
         weights = env.default_weights() if needs_ai else None
@@ -194,14 +250,21 @@ class Spot6PreflightAlgorithm(Spot6Algorithm):
             "raster": str(src_path),
             "sha256": sha256,
             "epsg": epsg,
+            "crs_authority": crs_authority,
+            "crs_authority_code": crs_authority_code,
             "crs_wkt": srs.ExportToWkt() if srs else None,
             "size_px": [ds.RasterXSize, ds.RasterYSize],
             "gsd_m": gsd,
-            "pixel_area_m2": gsd * abs(gt[5]),
+            "gsd_x_m": pixel_width_m,
+            "gsd_y_m": pixel_height_m,
+            "pixel_area_m2": pixel_area_m2,
             "bands": ds.RasterCount,
             "dtype": dtype,
             "has_alpha": has_alpha,
+            "alpha_band": alpha_band,
             "nodata": nodata,
+            "nodata_by_band": nodata_by_band,
+            "validity_mask_available": has_validity_mask,
             "venv_python": str(py) if py else None,
             "yolo_weights": str(weights) if weights else None,
             "trained_gsd_m": MODEL_GSD,
@@ -217,7 +280,8 @@ class Spot6PreflightAlgorithm(Spot6Algorithm):
             feedback.reportError("CẢNH BÁO: " + w, fatalError=False)
         feedback.pushInfo(f"Manifest: {out}")
         feedback.pushInfo(
-            f"Ảnh {ds.RasterXSize}x{ds.RasterYSize}px, GSD {gsd:.3f} m, EPSG:{epsg}, "
+            f"Ảnh {ds.RasterXSize}x{ds.RasterYSize}px, GSD {gsd:.3f} m, "
+            f"{'EPSG:' + str(epsg) if epsg else 'CRS chiếu tùy biến'}, "
             f"{ds.RasterCount} band {dtype}"
         )
         return {"MANIFEST": str(out), "WORK_DIR": str(work_dir), "WARNINGS": len(warnings)}

@@ -1,10 +1,15 @@
 {
   "schema_version": 1,
   "python": {
-    "version": "3.13.13",
-    "url": "https://www.python.org/ftp/python/3.13.13/python-3.13.13-embed-amd64.zip"
+    "version": "3.13.17",
+    "url": "https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip",
+    "sha256": "9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38"
   },
-  "pip_url": "https://bootstrap.pypa.io/get-pip.py",
+  "pip": {
+    "version": "26.0.1",
+    "url": "https://files.pythonhosted.org/packages/de/f0/c81e05b613866b76d2d1066490adf1a3dbc4ee9d9c839961c3fc8a6997af/pip-26.0.1-py3-none-any.whl",
+    "sha256": "bdb1b08f4274833d62c1aa29e20907365a2ceb950410df15fc9521bad440122b"
+  },
   "pytorch": {
     "cpu_index_url": "https://download.pytorch.org/whl/cpu",
     "torch": "2.12.1",

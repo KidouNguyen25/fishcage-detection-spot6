@@ -15,7 +15,7 @@ import shutil
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 SCHEMA_VERSION = 1
 _LEGACY_MODEL_STATUSES = frozenset({"PILOT_UNVALIDATED", "NOT_APPLICABLE"})
@@ -51,15 +51,38 @@ def sha256_file(path: Path) -> str:
 
 
 def _safe_relative_path(value: str) -> PurePosixPath:
+    if not isinstance(value, str) or not value or "\\x00" in value:
+        raise ReleaseManifestError(f"managed file must be a safe relative path: {value!r}")
+    # Release manifests are platform-neutral and always use POSIX separators.
+    # Reject Windows drive/UNC/ADS syntax instead of interpreting it as a filename.
+    windows_path = PureWindowsPath(value)
     path = PurePosixPath(value)
-    if not value or path.is_absolute() or ".." in path.parts or "." in path.parts:
+    if (
+        "\\" in value
+        or ":" in value
+        or path.is_absolute()
+        or windows_path.is_absolute()
+        or windows_path.drive
+        or any(part in {"", ".", ".."} for part in path.parts)
+    ):
         raise ReleaseManifestError(f"managed file must be a safe relative path: {value!r}")
     return path
 
 
 def _safe_join(root: Path, relative_path: str) -> Path:
     relative = _safe_relative_path(relative_path)
-    return Path(root).joinpath(*relative.parts)
+    root_path = Path(root).resolve()
+    candidate = root_path.joinpath(*relative.parts)
+    # Resolve existing symlinks/junctions as well as '..' components before
+    # reading, replacing, or repairing a managed file.
+    resolved = candidate.resolve(strict=False)
+    try:
+        resolved.relative_to(root_path)
+    except ValueError as exc:
+        raise ReleaseManifestError(
+            f"managed file resolves outside its installed root: {relative_path!r}"
+        ) from exc
+    return candidate
 
 
 def _validate_hash(value: object, label: str) -> None:

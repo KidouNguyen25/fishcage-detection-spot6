@@ -103,10 +103,12 @@ def scene_normalizer(src, preprocess: dict):
     normalize = preprocess["normalize"]
     sample_px = 2_000_000
     step = max(1, int(math.sqrt(src.width * src.height / sample_px)))
+    sample_height = max(1, src.height // step)
+    sample_width = max(1, src.width // step)
     sampled = src.read(
-        [1, 2, 3], out_shape=(3, max(1, src.height // step), max(1, src.width // step))
+        [1, 2, 3], out_shape=(3, sample_height, sample_width)
     ).astype(np.float32)
-    valid = sampled.sum(axis=0) > 0
+    valid = src.dataset_mask(out_shape=(sample_height, sample_width)) > 0
     lum = sampled.mean(axis=0)
     roi = valid
     if normalize.get("roi", "valid") == "water":
@@ -193,6 +195,7 @@ def polygon_nms(records, iou_thr, cell_m=200.0):
 def main():
     args = parse_args()
     import rasterio
+    from affine import Affine
     from rasterio.windows import Window
     from shapely.geometry import Polygon
     from ultralytics import YOLO
@@ -202,35 +205,72 @@ def main():
     print(f"device={device}", flush=True)
     model = YOLO(args.weights)
     with rasterio.open(args.raster) as src:
+        if src.count < 3:
+            raise ModelContractError("Raster phai co toi thieu 3 band RGB.")
+        if src.crs is None or not src.crs.is_projected:
+            raise ModelContractError(
+                "Raster phai co CRS chieu hop le; khong the tinh tile/area tren CRS dia ly."
+            )
+        if src.transform == Affine.identity():
+            raise ModelContractError(
+                "Raster khong co GeoTransform dia ly; hay georeference anh truoc khi chay."
+            )
+        linear_units = str(src.crs.linear_units or "").strip().lower()
+        if linear_units not in {"metre", "meter", "metres", "meters"}:
+            raise ModelContractError(
+                f"CRS phai dung don vi met, nhung raster dang dung {linear_units or 'unknown'}."
+            )
+        pixel_width_m, pixel_height_m = (abs(float(value)) for value in src.res)
+        if (
+            not math.isfinite(pixel_width_m)
+            or not math.isfinite(pixel_height_m)
+            or pixel_width_m <= 0
+            or pixel_height_m <= 0
+        ):
+            raise ModelContractError("Raster co kich thuoc pixel khong hop le.")
+        if args.tile_ground_m <= 0 or not 0.0 <= args.overlap < 1.0:
+            raise ModelContractError("tile-ground-m phai > 0 va overlap phai nam trong [0, 1).")
+        if not 0.0 <= args.conf <= 1.0 or not 0.0 <= args.iou <= 1.0:
+            raise ModelContractError("conf va iou phai nam trong [0, 1].")
+        if not 0.0 <= args.nms_iou <= 1.0 or not 0.0 <= args.min_valid_frac <= 1.0:
+            raise ModelContractError("nms-iou va min-valid-frac phai nam trong [0, 1].")
         normalize_rgb, normalization = scene_normalizer(src, preprocess)
         imgsz = int(preprocess.get("out_size", args.imgsz))
-        px_m = src.res[0]
-        tile_px = round(args.tile_ground_m / px_m)
-        step = max(1, int(tile_px * (1.0 - args.overlap)))
-        cols = max(1, math.ceil((src.width - tile_px) / step) + 1)
-        rows = max(1, math.ceil((src.height - tile_px) / step) + 1)
+        tile_width_px = max(1, round(args.tile_ground_m / pixel_width_m))
+        tile_height_px = max(1, round(args.tile_ground_m / pixel_height_m))
+        step_x = max(1, int(tile_width_px * (1.0 - args.overlap)))
+        step_y = max(1, int(tile_height_px * (1.0 - args.overlap)))
+        cols = max(1, math.ceil((src.width - tile_width_px) / step_x) + 1)
+        rows = max(1, math.ceil((src.height - tile_height_px) / step_y) + 1)
         total = cols * rows
         print(
-            f"tiles={total} tile_px={tile_px} conf={args.conf} nms={args.nms_iou} "
+            f"tiles={total} tile_px={tile_width_px}x{tile_height_px} "
+            f"conf={args.conf} nms={args.nms_iou} "
             f"preprocess={normalization['mode']} imgsz={imgsz}",
             flush=True,
         )
 
-        has_alpha = src.count >= 4
         records = []
         done = 0
         for r in range(rows):
             for c in range(cols):
                 done += 1
-                x0 = min(c * step, max(0, src.width - tile_px))
-                y0 = min(r * step, max(0, src.height - tile_px))
-                win = Window(x0, y0, min(tile_px, src.width - x0), min(tile_px, src.height - y0))
-                data = src.read(window=win)
-                rgb = data[:3].transpose(1, 2, 0)
-                valid = (data[3] > 0) if has_alpha else (rgb.sum(axis=2) > 0)
+                x0 = min(c * step_x, max(0, src.width - tile_width_px))
+                y0 = min(r * step_y, max(0, src.height - tile_height_px))
+                win = Window(
+                    x0,
+                    y0,
+                    min(tile_width_px, src.width - x0),
+                    min(tile_height_px, src.height - y0),
+                )
+                data = src.read([1, 2, 3], window=win)
+                rgb = data.transpose(1, 2, 0)
+                valid = src.dataset_mask(window=win) > 0
                 if valid.mean() < args.min_valid_frac:
                     continue
-                model_input = prepare_model_input(normalize_rgb(rgb), preprocess)
+                normalized = normalize_rgb(rgb)
+                normalized[~valid] = 0
+                model_input = prepare_model_input(normalized, preprocess)
                 res = model.predict(
                     model_input,
                     imgsz=imgsz,
@@ -272,6 +312,11 @@ def main():
                     )
             print(f"PROGRESS {100.0 * done / total:.1f}", flush=True)
         epsg = src.crs.to_epsg()
+        crs_name = (
+            f"urn:ogc:def:crs:EPSG::{epsg}"
+            if epsg is not None
+            else src.crs.to_wkt()
+        )
 
     non_edge = [x for x in records if not x["on_edge"]]
     edge = [x for x in records if x["on_edge"]]
@@ -298,7 +343,7 @@ def main():
         json.dumps(
             {
                 "type": "FeatureCollection",
-                "crs": {"type": "name", "properties": {"name": f"urn:ogc:def:crs:EPSG::{epsg}"}},
+                "crs": {"type": "name", "properties": {"name": crs_name}},
                 "features": feats,
             }
         ),

@@ -21,6 +21,7 @@ from qgis.core import (
 
 from .base import Spot6Algorithm
 from ..core import geometry as geom_core
+from ..core.geo_contract import is_projected_metre_crs
 
 
 class Spot6SplitByAreaAlgorithm(Spot6Algorithm):
@@ -102,6 +103,10 @@ class Spot6SplitByAreaAlgorithm(Spot6Algorithm):
         source = self.parameterAsSource(parameters, self.INPUT, context)
         if source is None:
             raise QgsProcessingException("Cần lớp polygon đầu vào (kết quả bước 03 hoặc 04).")
+        if not is_projected_metre_crs(source.sourceCrs()):
+            raise QgsProcessingException(
+                "Bước 05 yêu cầu lớp polygon có CRS chiếu theo mét để tính diện tích và kích thước bè."
+            )
 
         pixel_size = self.parameterAsDouble(parameters, self.PIXEL_SIZE, context)
         pixel_area = max(float(pixel_size) * float(pixel_size), 1e-12)
@@ -120,17 +125,19 @@ class Spot6SplitByAreaAlgorithm(Spot6Algorithm):
             manual_reference_area=manual_reference_area,
             pixel_area=pixel_area,
         )
-        if profile["count"] == 0:
+        if profile["count"] == 0 and source.featureCount() != 0:
             raise QgsProcessingException("Không tìm thấy polygon hợp lệ để tách.")
-
-        feedback.pushInfo(
-            "Mẫu A: "
-            f"count={profile['ref_count']}, "
-            f"area={profile['area']:.3f}, "
-            f"length={profile['length']:.3f}, "
-            f"width={profile['width']:.3f}, "
-            f"ratio={profile['ratio']:.3f}"
-        )
+        if profile["count"] == 0:
+            feedback.pushInfo("Lớp đầu vào rỗng; giữ nguyên schema và xuất lớp polygon rỗng.")
+        else:
+            feedback.pushInfo(
+                "Mẫu A: "
+                f"count={profile['ref_count']}, "
+                f"area={profile['area']:.3f}, "
+                f"length={profile['length']:.3f}, "
+                f"width={profile['width']:.3f}, "
+                f"ratio={profile['ratio']:.3f}"
+            )
 
         fields = self._output_fields(source.fields())
         sink, dest_id = self.parameterAsSink(

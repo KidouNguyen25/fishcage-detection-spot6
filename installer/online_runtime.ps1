@@ -28,8 +28,8 @@ function Download-Checked {
     param(
         [Parameter(Mandatory)][string]$Url,
         [Parameter(Mandatory)][string]$Destination,
-        [int64]$ExpectedSize = 0,
-        [string]$ExpectedSha256 = ''
+        [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ExpectedSha256,
+        [int64]$ExpectedSize = 0
     )
     $Parent = Split-Path -Parent $Destination
     [System.IO.Directory]::CreateDirectory($Parent) | Out-Null
@@ -39,15 +39,29 @@ function Download-Checked {
     $Client = [System.Net.WebClient]::new()
     try { $Client.DownloadFile($Url, $Partial) } finally { $Client.Dispose() }
     if ($ExpectedSize -gt 0 -and (Get-Item -LiteralPath $Partial).Length -ne $ExpectedSize) {
+        Remove-Item -LiteralPath $Partial -Force -ErrorAction SilentlyContinue
         throw "Downloaded file has wrong size: $Url"
     }
-    if ($ExpectedSha256) {
-        $Actual = (Get-FileHash -LiteralPath $Partial -Algorithm SHA256).Hash
-        if ($Actual -ne $ExpectedSha256.ToUpperInvariant()) {
-            throw "Downloaded file has wrong SHA-256: $Url"
-        }
+    $Actual = (Get-FileHash -LiteralPath $Partial -Algorithm SHA256).Hash
+    if ($Actual -ne $ExpectedSha256.ToUpperInvariant()) {
+        Remove-Item -LiteralPath $Partial -Force -ErrorAction SilentlyContinue
+        throw "Downloaded file has wrong SHA-256: $Url"
     }
     Move-Item -LiteralPath $Partial -Destination $Destination -Force
+}
+
+function Ensure-CheckedDownload {
+    param(
+        [Parameter(Mandatory)][string]$Url,
+        [Parameter(Mandatory)][string]$Destination,
+        [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ExpectedSha256
+    )
+    if (Test-Path -LiteralPath $Destination -PathType Leaf) {
+        $CachedHash = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash
+        if ($CachedHash -eq $ExpectedSha256.ToUpperInvariant()) { return }
+        Remove-Item -LiteralPath $Destination -Force
+    }
+    Download-Checked -Url $Url -Destination $Destination -ExpectedSha256 $ExpectedSha256
 }
 
 function Set-EmbeddedPythonSite {
@@ -79,6 +93,11 @@ if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
     throw "Missing online runtime manifest: $ManifestPath"
 }
 $Manifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
+foreach ($Artifact in @($Manifest.python, $Manifest.pip)) {
+    if (-not $Artifact.url -or [string]$Artifact.sha256 -notmatch '^[A-Fa-f0-9]{64}$') {
+        throw 'Online runtime manifest must pin every bootstrap artifact with a SHA-256 checksum.'
+    }
+}
 
 $CacheRoot = Join-Path $AppRoot 'cache'
 $RuntimeRoot = Join-Path $AppRoot 'runtime'
@@ -87,10 +106,12 @@ $RuntimeRoot = Join-Path $AppRoot 'runtime'
 Write-RuntimeLog "Provisioning online runtime into $RuntimeRoot"
 
 $PythonArchive = Join-Path $CacheRoot "python-$($Manifest.python.version)-embed-amd64.zip"
-if (-not (Test-Path -LiteralPath $PythonArchive -PathType Leaf)) {
-    Write-RuntimeLog "Downloading Python $($Manifest.python.version)"
-    Download-Checked -Url ([string]$Manifest.python.url) -Destination $PythonArchive
-}
+Write-RuntimeLog "Checking pinned Python $($Manifest.python.version) archive"
+Ensure-CheckedDownload -Url ([string]$Manifest.python.url) -Destination $PythonArchive -ExpectedSha256 ([string]$Manifest.python.sha256)
+
+$PipWheel = Join-Path $CacheRoot "pip-$($Manifest.pip.version)-py3-none-any.whl"
+Write-RuntimeLog "Checking pinned pip $($Manifest.pip.version) wheel"
+Ensure-CheckedDownload -Url ([string]$Manifest.pip.url) -Destination $PipWheel -ExpectedSha256 ([string]$Manifest.pip.sha256)
 
 # Idempotent: a partial runtime from a previous failed attempt must not remain.
 if (Test-Path -LiteralPath $RuntimeRoot) { Remove-Item -LiteralPath $RuntimeRoot -Recurse -Force }
@@ -100,12 +121,18 @@ Set-EmbeddedPythonSite -RuntimeRoot $RuntimeRoot
 $Python = Join-Path $RuntimeRoot 'python.exe'
 if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) { throw "python.exe missing after extract: $Python" }
 
-$GetPip = Join-Path $CacheRoot 'get-pip.py'
-if (-not (Test-Path -LiteralPath $GetPip -PathType Leaf)) {
-    Download-Checked -Url ([string]$Manifest.pip_url) -Destination $GetPip
+# Bootstrap pip from a pinned, hash-verified wheel instead of a mutable get-pip.py.
+$SitePackages = Join-Path $RuntimeRoot 'Lib\site-packages'
+[System.IO.Directory]::CreateDirectory($SitePackages) | Out-Null
+$PipWheelZip = Join-Path $CacheRoot "pip-$($Manifest.pip.version).zip"
+Copy-Item -LiteralPath $PipWheel -Destination $PipWheelZip -Force
+try {
+    Expand-Archive -LiteralPath $PipWheelZip -DestinationPath $SitePackages -Force
+} finally {
+    Remove-Item -LiteralPath $PipWheelZip -Force -ErrorAction SilentlyContinue
 }
-Write-RuntimeLog 'Installing pip'
-Invoke-Checked -FilePath $Python -ArgumentList @($GetPip, '--disable-pip-version-check') -Label 'Install pip'
+Write-RuntimeLog "Bootstrapped pip $($Manifest.pip.version) from verified wheel"
+Invoke-Checked -FilePath $Python -ArgumentList @('-m', 'pip', '--version') -Label 'Verify pip bootstrap'
 
 Write-RuntimeLog "Installing torch $($Manifest.pytorch.torch)+cpu / torchvision $($Manifest.pytorch.torchvision)+cpu"
 Invoke-Checked -FilePath $Python -ArgumentList @(

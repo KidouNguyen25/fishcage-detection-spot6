@@ -30,6 +30,7 @@ from qgis.core import (
 
 from .base import Spot6Algorithm
 from ..core import geometry as geom_core
+from ..core.geo_contract import is_projected_metre_crs
 
 
 class AreaLabelStylePostProcessor(QgsProcessingLayerPostProcessorInterface):
@@ -186,6 +187,10 @@ class Spot6BoundingBoxLabelAlgorithm(Spot6Algorithm):
         source = self.parameterAsSource(parameters, self.INPUT, context)
         if source is None:
             raise QgsProcessingException("Input split polygon layer is required.")
+        if not is_projected_metre_crs(source.sourceCrs()):
+            raise QgsProcessingException(
+                "Bước 07 yêu cầu lớp polygon có CRS chiếu theo mét để tính khung và diện tích."
+            )
 
         padding = self.parameterAsDouble(parameters, self.FRAME_PADDING, context)
         force_square = self.parameterAsBool(parameters, self.FORCE_SQUARE, context)
@@ -266,7 +271,11 @@ class Spot6BoundingBoxLabelAlgorithm(Spot6Algorithm):
             if feature.geometry() is not None and not feature.geometry().isEmpty()
         ]
         if not areas:
-            raise QgsProcessingException("No valid bounding frames were created.")
+            if total != 0:
+                raise QgsProcessingException("No valid bounding frames were created.")
+            feedback.pushInfo("Lớp đầu vào rỗng; xuất lớp khung bao rỗng với schema đầy đủ.")
+            self._register_output_style(context, dest_id, label_field)
+            return {self.OUTPUT: dest_id}
 
         area_values = np.asarray(areas, dtype=float)
         if reference_area <= 0:

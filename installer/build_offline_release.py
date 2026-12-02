@@ -182,11 +182,13 @@ COMMON_PLUGIN_FILES = (
     "core/__init__.py",
     "core/env.py",
     "core/geometry.py",
+    "core/geo_contract.py",
     "core/health.py",
     "core/params.py",
     "core/release.py",
     "core/release_contract.py",
     "core/raster_contract.py",
+    "core/qc_matching.py",
     "core/install_identity.py",
 )
 TRADITIONAL_PLUGIN_FILES = COMMON_PLUGIN_FILES + ("algorithms/alg03_classify.py",)
@@ -224,10 +226,14 @@ def _copy_plugin(
         if edition == release_contract.EDITION_TRADITIONAL
         else AI_PLUGIN_FILES
     )
+    missing = [relative for relative in files if not (source / relative).is_file()]
+    if missing:
+        raise ReleaseBuildError(
+            "Plugin source khong day du cho edition "
+            f"{edition!r}; thieu: " + ", ".join(missing)
+        )
     for relative in files:
         source_file = source / relative
-        if not source_file.is_file():
-            continue
         destination_file = destination / relative
         destination_file.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source_file, destination_file)
@@ -547,6 +553,13 @@ def assemble_release(
                 "verify_install.ps1",
             )
         )
+        if online:
+            owned_files.update(
+                {
+                    "installer/online_runtime.ps1",
+                    "installer/online_runtime.json",
+                }
+            )
         manifest["owned_files"] = sorted(owned_files)
         manifest_path = payload_data / "release_manifest.json"
         release.write_release_manifest(manifest_path, manifest)
